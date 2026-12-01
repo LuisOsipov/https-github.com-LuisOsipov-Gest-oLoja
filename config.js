@@ -3,6 +3,6 @@
 // quem protege os dados são o login e as regras do banco.
 // NUNCA coloque aqui a chave "service_role" / "secret".
 window.APP_CONFIG = {
-  SUPABASE_URL: "COLE_AQUI_A_URL_DO_PROJETO",
-  SUPABASE_ANON_KEY: "COLE_AQUI_A_CHAVE_ANON_OU_PUBLISHABLE"
+  SUPABASE_URL: "https://mdcappfhghxrwqsvieoy.supabase.co",
+  SUPABASE_ANON_KEY: "sb_publishable_SE9MpnEBieybVAEeg35LeA_Zg3AcBwY"
 };
