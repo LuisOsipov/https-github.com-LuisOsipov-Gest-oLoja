@@ -35,6 +35,7 @@ button.x{border:0;background:none;color:var(--mut);cursor:pointer;font-size:16px
 .scroll{overflow-x:auto}
 table{width:100%;border-collapse:collapse}td,th{padding:7px 6px;text-align:right;border-top:1px solid var(--bd)}td:first-child,th:first-child{text-align:left}th{color:var(--mut);font-weight:500;border-top:0}tr[data-m]{cursor:pointer}.tt td{font-weight:600;background:var(--bg)}.sub td{color:var(--mut)}.sub td:first-child{padding-left:22px}
 .ov{position:fixed;inset:0;z-index:50;background:var(--bg);display:flex;align-items:center;justify-content:center;padding:20px}.ov.hide{display:none}
+.chip.old{opacity:.6}
 </style>
 <script src="config.js"></script>
 <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2/dist/umd/supabase.js"></script>
@@ -121,19 +122,38 @@ table{width:100%;border-collapse:collapse}td,th{padding:7px 6px;text-align:right
 <div id="pend"></div>
 </div>
 <div class="card">
+<h2>Lançar por código de barras</h2>
+<p class="mut" style="margin:0 0 8px;font-size:13px">Use o leitor de código de barras: ele digita o código e dá Enter. Leia o código da nota (44 dígitos, ou o QR do cupom) para identificar o mercado e, em seguida, o código de cada produto. Digite o preço do cupom e dê Enter.</p>
+<div class="row"><input id="bcMerc" list="mercList" placeholder="Mercado"><input type="date" id="bcData"></div>
+<div class="row" style="margin-top:8px"><input id="bcIn" autocomplete="off" placeholder="Aponte o leitor aqui e leia o código"></div>
+<div id="bcInfo" class="mut" style="margin:8px 0;font-size:14px"></div>
+<div id="bcForm" class="hide"><div class="row"><input id="bcNome" placeholder="Nome do produto"><input id="bcPreco" type="number" step="0.01" inputmode="decimal" placeholder="Preço (R$)"><button class="p" id="bcSave">Salvar</button></div></div>
+<div id="bcLog"></div>
+<datalist id="mercList"></datalist><datalist id="prodList"></datalist>
+</div>
+<div class="card">
 <h2>Adicionar produto manualmente</h2>
 <div class="row">
 <input id="mNome" placeholder="Produto (ex.: Arroz 5kg)">
-<input id="mMerc" placeholder="Mercado">
+<input id="mMerc" list="mercList" placeholder="Mercado">
+<input id="mData" type="date">
 <input id="mPreco" type="number" step="0.01" inputmode="decimal" placeholder="Preço (R$)">
 <button class="p" id="mAdd">Salvar</button>
 </div>
 </div>
 <div class="card">
 <h2>Comparação de preços</h2>
+<p class="mut" style="margin:0 0 6px;font-size:13px">Mostra o preço mais recente em cada mercado, com a data da compra. Abra o histórico de um produto para editar ou excluir uma compra.</p>
 <div id="venc"></div>
-<input id="busca" placeholder="Buscar produto" style="margin:8px 0">
+<div class="row" style="margin:8px 0"><input id="busca" placeholder="Buscar produto"><select id="cDias"><option value="">Todas as datas</option><option value="30">Últimos 30 dias</option><option value="60">Últimos 60 dias</option><option value="90">Últimos 90 dias</option><option value="180">Últimos 180 dias</option></select></div>
 <div id="comp"></div>
+</div>
+<div class="card">
+<h2>Relatório de histórico de preços</h2>
+<div class="row"><input id="rProd" list="prodList" placeholder="Produto (vazio = todos)"><select id="rMerc"><option value="">Todos os mercados</option></select></div>
+<div class="row" style="margin-top:8px"><div><label class="mut">De</label><input type="date" id="rDe"></div><div><label class="mut">Até</label><input type="date" id="rAte"></div><button class="p" id="rGo" style="align-self:end">Gerar relatório</button></div>
+<div id="rOut" style="margin-top:10px"></div>
+<div class="row hide" id="rBtns" style="margin-top:10px"><button class="p" id="rPdf">Baixar PDF</button><button class="p" id="rCsv">Baixar CSV</button></div>
 </div>
 </section>
 <section id='t-imp' class='hide'>
@@ -337,20 +357,156 @@ $('#mAdd').onclick=async()=>{
   const name=$('#mNome').value.trim(),market=$('#mMerc').value.trim(),price=parseFloat($('#mPreco').value);
   if(!name||!market||!(price>0))return alert('Preencha produto, mercado e preço.');
   if(!db)return warn('Sincronização indisponível.');
-  try{await db.collection('items').add({name,key:norm(name),market,date:today,price,un:'',ts:Date.now()});$('#mNome').value='';$('#mPreco').value=''}catch(x){warn('Não foi possível salvar.')}
+  try{await db.collection('items').add({name,key:norm(name),market,date:$('#mData').value||today,price,un:'',ts:Date.now()});$('#mNome').value='';$('#mPreco').value=''}catch(x){warn('Não foi possível salvar.')}
 };
-$('#busca').oninput=renderComp;
+/* ---------- Produtos: comparação, edição, código de barras e histórico ---------- */
+let editId=null,openK=new Set(),mercMap={},relData=null;
+const bcLog=[];let bc={ean:'',nf:'',cnpj:''};
+function grupos(list){
+  const em={},g={};
+  list.forEach(i=>{if(i.ean&&!em[i.ean])em[i.ean]=i.key});
+  list.forEach(i=>{const k=i.ean&&em[i.ean]?em[i.ean]:i.key;(g[k]=g[k]||{k,name:i.name,all:[]}).all.push(i)});
+  return Object.values(g).map(p=>{p.all.sort((a,b)=>(b.date||'').localeCompare(a.date||'')||(b.ts||0)-(a.ts||0));p.name=p.all[0].name;return p});
+}
+const ageD=d=>d?Math.round((Date.parse(today)-Date.parse(d))/864e5):0;
+function rowItem(i){
+  if(i.id===editId)return `<div class="li" style="display:block"><div class="row"><input data-f="name" value="${esc(i.name)}" placeholder="Produto"><input data-f="market" list="mercList" value="${esc(i.market)}" placeholder="Mercado"><input data-f="date" type="date" value="${esc(i.date)}"><input data-f="price" type="number" step="0.01" inputmode="decimal" value="${esc(i.price)}"></div><div style="margin-top:6px"><button class="p" data-is="${esc(i.id)}">Salvar</button> <button class="x" data-ic="1">Cancelar</button></div></div>`;
+  return `<div class="li"><div class="g"><b>${fd(i.date||'')}</b> · ${esc(i.market)}<br><small>${esc(i.name)}${i.un?' · '+esc(i.un):''}</small></div><b>${brl(i.price)}</b><button class="x" data-ie="${esc(i.id)}" title="Editar">✎</button><button class="x" data-id="${esc(i.id)}" title="Excluir">✕</button></div>`;
+}
+$('#busca').oninput=renderComp;$('#cDias').onchange=renderComp;
+$('#comp').addEventListener('toggle',e=>{const k=e.target.dataset&&e.target.dataset.k;if(k===undefined)return;if(e.target.open)openK.add(k);else openK.delete(k)},true);
 function renderComp(){
-  const q=norm($('#busca').value),g={};
-  const em={};items.forEach(i=>{if(i.ean&&!em[i.ean])em[i.ean]=i.key});items.forEach(i=>{const k=i.ean&&em[i.ean]?em[i.ean]:i.key;(g[k]=g[k]||{name:i.name,m:{}});const cur=g[k].m[i.market];if(!cur||i.date>=cur.date)g[k].m[i.market]=i});
-  const all=Object.values(g),wins={};let multi=0;
-  all.forEach(p=>{const e=Object.entries(p.m);if(e.length<2)return;multi++;const best=Math.min(...e.map(x=>x[1].price));e.forEach(([k,v])=>{if(v.price===best)wins[k]=(wins[k]||0)+1})});
+  const q=norm($('#busca').value),dias=+$('#cDias').value||0;
+  const mk=[...new Set(items.map(i=>i.market).filter(Boolean))].sort();
+  $('#mercList').innerHTML=mk.map(m=>`<option value="${esc(m)}">`).join('');
+  const rm=$('#rMerc'),cur=rm.value;rm.innerHTML='<option value="">Todos os mercados</option>'+mk.map(m=>`<option value="${esc(m)}">${esc(m)}</option>`).join('');rm.value=mk.includes(cur)?cur:'';
+  const G=grupos(items);
+  $('#prodList').innerHTML=G.map(p=>`<option value="${esc(p.name)}">`).join('');
+  if(editId&&document.activeElement&&document.activeElement.tagName==='INPUT'&&$('#comp').contains(document.activeElement))return;
+  const cut=dias?new Date(Date.now()-dias*864e5).toISOString().slice(0,10):'',wins={};let multi=0;
+  const info=G.map(p=>{const seen={},rec=[];p.all.forEach(i=>{if(cut&&(i.date||'')<cut)return;if(!seen[i.market]){seen[i.market]=1;rec.push(i)}});rec.sort((a,b)=>a.price-b.price);return{p,rec}});
+  info.forEach(({rec})=>{if(rec.length<2)return;multi++;const b=rec[0].price;rec.forEach(v=>{if(v.price===b)wins[v.market]=(wins[v.market]||0)+1})});
   const w=Object.entries(wins).sort((a,b)=>b[1]-a[1])[0];
   $('#venc').innerHTML=w?`<div class="chip best">Mais barato no geral: ${esc(w[0])} (menor preço em ${w[1]} de ${multi} produtos comparáveis)</div>`:'<span class="mut">Cadastre o mesmo produto em 2 ou mais mercados para ver qual compensa mais.</span>';
-  const f=all.filter(p=>!q||norm(p.name).includes(q)).sort((a,b)=>a.name.localeCompare(b.name));
-  $('#comp').innerHTML=f.length?f.map(p=>{const e=Object.entries(p.m).sort((a,b)=>a[1].price-b[1].price),best=e.length>1?e[0][1].price:null;
-    return`<div class="li" style="display:block"><b>${esc(p.name)}</b><div class="scroll">${e.map(([k,v])=>`<span class="chip${v.price===best?' best':''}">${esc(k)}: ${brl(v.price)}</span>`).join('')}</div></div>`}).join(''):'<span class="mut">Nenhum produto cadastrado.</span>';
+  const f=info.filter(({p})=>!q||norm(p.name).includes(q)).sort((a,b)=>a.p.name.localeCompare(b.p.name));
+  $('#comp').innerHTML=f.length?f.map(({p,rec})=>{
+    const best=rec[0],multiM=rec.length>1;
+    const chips=rec.map(v=>{const age=ageD(v.date),pct=multiM&&v!==best&&best.price?Math.round((v.price/best.price-1)*100):0;
+      return `<span class="chip${multiM&&v.price===best.price?' best':''}${age>90?' old':''}">${esc(v.market)}: <b>${brl(v.price)}</b> · ${fd(v.date||'')} ${age>0?'(há '+age+'d)':'(hoje)'}${pct>0?' · +'+pct+'%':''}</span>`}).join('');
+    return `<div class="li" style="display:block"><b>${esc(p.name)}</b>${multiM?`<div class="mut" style="font-size:13px">Mais barato: ${esc(best.market)} · ${brl(best.price)} · comprado em ${fd(best.date||'')}</div>`:''}<div>${chips||'<span class="mut">Sem compras no período escolhido.</span>'}</div><details data-k="${esc(p.k)}"${openK.has(p.k)?' open':''} style="margin-top:6px"><summary class="mut">Histórico de compras (${p.all.length}) · editar ou excluir</summary>${p.all.map(rowItem).join('')}</details></div>`}).join(''):'<span class="mut">Nenhum produto cadastrado.</span>';
 }
+$('#comp').onclick=async e=>{
+  const d=e.target.dataset;
+  if(d.ie){editId=d.ie;renderComp();return}
+  if(d.ic){editId=null;renderComp();return}
+  if(d.id){const it=items.find(x=>x.id===d.id);if(!it||!db)return;
+    if(!confirm('Excluir esta compra?\n'+it.name+'\n'+it.market+' · '+fd(it.date||'')+' · '+brl(it.price)))return;
+    try{await db.doc('items/'+d.id).delete()}catch(x){warn('Não foi possível excluir. Seu perfil pode ser somente leitura.')}return}
+  if(d.is){if(!db)return;const row=e.target.closest('.li'),v={};row.querySelectorAll('[data-f]').forEach(el=>v[el.dataset.f]=el.value.trim());
+    const price=parseFloat(String(v.price).replace(',','.'));
+    if(!v.name||!v.market||!v.date||!(price>0))return alert('Preencha produto, mercado, data e preço.');
+    try{await db.doc('items/'+d.is).update({name:v.name,key:norm(v.name),market:v.market,date:v.date,price:r2(price)});editId=null;e.target.blur();renderComp()}
+    catch(x){warn('Não foi possível salvar a alteração.')}}
+};
+
+/* --- lançamento por código de barras --- */
+const fmtCnpj=c=>c.replace(/^(\d{2})(\d{3})(\d{3})(\d{4})(\d{2})$/,'$1.$2.$3/$4/$5').replace(/\/(\d{4})\/(\d{2})$/,'/$1-$2');
+function bcRender(){$('#bcLog').innerHTML=bcLog.slice(0,8).map(t=>`<div class="li"><small>✓ ${esc(t)}</small></div>`).join('')}
+function bcScan(v){
+  const ch=(v.match(/\d{44}/)||[''])[0];
+  if(ch){
+    const cnpj=ch.slice(6,20);bc.nf=ch;bc.cnpj=cnpj;
+    if(mercMap[cnpj])$('#bcMerc').value=mercMap[cnpj];
+    const ja=items.some(i=>i.nf===ch||i.nfb===ch);
+    $('#bcInfo').innerHTML=`Nota nº ${+ch.slice(25,34)} (série ${+ch.slice(22,25)}) · CNPJ ${fmtCnpj(cnpj)}${mercMap[cnpj]?' · '+esc(mercMap[cnpj]):' · digite o nome do mercado acima (fica salvo para as próximas notas)'}${ja?'<br><b class="des">Esta nota já tem itens lançados.</b>':''}`;
+    $('#bcForm').classList.add('hide');$('#bcIn').focus();return}
+  if(/^\d{8,14}$/.test(v)){
+    bc.ean=v;
+    const last=items.filter(i=>i.ean===v).sort((a,b)=>(b.date||'').localeCompare(a.date||'')||(b.ts||0)-(a.ts||0))[0];
+    $('#bcNome').value=last?last.name:'';$('#bcPreco').value='';$('#bcForm').classList.remove('hide');
+    $('#bcInfo').innerHTML=last?`${esc(last.name)}<br><small>Último preço: ${brl(last.price)} em ${esc(last.market)} (${fd(last.date||'')})</small>`:`Produto novo (código ${esc(v)}). Digite o nome e o preço.`;
+    (last?$('#bcPreco'):$('#bcNome')).focus();return}
+  $('#bcInfo').textContent='Código não reconhecido: '+v;$('#bcIn').focus();
+}
+$('#bcIn').onkeydown=e=>{if(e.key!=='Enter')return;e.preventDefault();const v=e.target.value.trim();e.target.value='';if(v)bcScan(v)};
+$('#bcNome').onkeydown=e=>{if(e.key==='Enter'){e.preventDefault();$('#bcPreco').focus()}};
+$('#bcPreco').onkeydown=e=>{if(e.key==='Enter'){e.preventDefault();bcSave()}};
+$('#bcSave').onclick=bcSave;
+async function bcSave(){
+  const market=$('#bcMerc').value.trim(),name=$('#bcNome').value.trim(),price=parseFloat(String($('#bcPreco').value).replace(',','.'));
+  if(!market)return alert('Informe o mercado.');
+  if(!name||!(price>0))return alert('Informe o nome e o preço do produto.');
+  if(!db)return warn('Sem conexão com o servidor. Recarregue a página.');
+  try{
+    await db.collection('items').add({name,key:norm(name),market,date:$('#bcData').value||today,price:r2(price),un:'',ean:bc.ean,nf:'',nfb:bc.nf,ts:Date.now(),src:'barras'});
+    if(bc.cnpj&&mercMap[bc.cnpj]!==market)await db.doc('config/mercados').set({map:{...mercMap,[bc.cnpj]:market}});
+    bcLog.unshift(name+' · '+brl(price)+' · '+market);bcRender();
+    $('#bcForm').classList.add('hide');$('#bcInfo').textContent='Salvo. Leia o próximo produto.';bc.ean='';$('#bcIn').focus();
+  }catch(x){warn('Não foi possível salvar.')}
+}
+
+/* --- relatório de histórico de preços --- */
+function relCalc(){
+  const q=norm($('#rProd').value),mk=$('#rMerc').value,de=$('#rDe').value,ate=$('#rAte').value,out=[];
+  grupos(items).filter(p=>!q||norm(p.name).includes(q)).sort((a,b)=>a.name.localeCompare(b.name)).forEach(p=>{
+    const L=p.all.filter(i=>(!mk||i.market===mk)&&(!de||i.date>=de)&&(!ate||i.date<=ate)).sort((a,b)=>(a.date||'').localeCompare(b.date||'')||(a.ts||0)-(b.ts||0));
+    if(!L.length)return;
+    const prev={},hist=L.map(i=>{const pr=prev[i.market];prev[i.market]=i.price;return{date:i.date,market:i.market,price:i.price,v:pr?(i.price/pr-1)*100:null}});
+    const by={};L.forEach(i=>(by[i.market]=by[i.market]||[]).push(i));
+    const per=Object.entries(by).map(([m,a])=>{const ps=a.map(x=>x.price),last=a[a.length-1];return{market:m,n:a.length,min:Math.min(...ps),max:Math.max(...ps),avg:ps.reduce((s,x)=>s+x,0)/ps.length,last:last.price,lastDate:last.date}}).sort((a,b)=>a.last-b.last);
+    out.push({name:p.name,per,hist});
+  });
+  return out;
+}
+function svgChart(hist){
+  const W=640,H=220,P={l:50,r:10,t:10,b:28},ms=[...new Set(hist.map(h=>h.market))],cols=['#1f6f5c','#b3402f','#3a6ea5','#c28a1b','#7a4fa3','#2f8f9d','#8a8a2a','#c2527a'];
+  const ds=hist.map(h=>Date.parse(h.date)),x0=Math.min(...ds),x1=Math.max(...ds),ps=hist.map(h=>h.price),y0=Math.min(...ps),y1=Math.max(...ps);
+  const sx=d=>P.l+(x1===x0?(W-P.l-P.r)/2:(d-x0)/(x1-x0)*(W-P.l-P.r)),sy=v=>P.t+(y1===y0?(H-P.t-P.b)/2:(1-(v-y0)/(y1-y0))*(H-P.t-P.b));
+  let s=`<svg viewBox="0 0 ${W} ${H}" style="width:100%;max-width:${W}px;height:auto" role="img" aria-label="Gráfico do histórico de preços">`;
+  [0,.5,1].forEach(t=>{const v=y0+(y1-y0)*t,y=sy(v);s+=`<line x1="${P.l}" x2="${W-P.r}" y1="${y}" y2="${y}" stroke="currentColor" stroke-opacity=".15"/><text x="${P.l-6}" y="${y+4}" font-size="11" text-anchor="end" fill="currentColor" fill-opacity=".7">${v.toFixed(2).replace('.',',')}</text>`});
+  [[x0,'start'],[x1,'end']].forEach(([d,a],i)=>{if(i&&x1===x0)return;s+=`<text x="${sx(d)}" y="${H-8}" font-size="11" text-anchor="${a}" fill="currentColor" fill-opacity=".7">${fd(new Date(d).toISOString().slice(0,10))}</text>`});
+  ms.forEach((m,k)=>{const pts=hist.filter(h=>h.market===m).map(h=>[sx(Date.parse(h.date)),sy(h.price)]),c=cols[k%cols.length];
+    if(pts.length>1)s+=`<polyline fill="none" stroke="${c}" stroke-width="2" points="${pts.map(p=>p.join(',')).join(' ')}"/>`;
+    pts.forEach(p=>s+=`<circle cx="${p[0]}" cy="${p[1]}" r="3.5" fill="${c}"/>`)});
+  s+='</svg><div>'+ms.map((m,k)=>`<span class="chip"><span style="color:${cols[k%cols.length]}">●</span> ${esc(m)}</span>`).join('')+'</div>';
+  return s;
+}
+const varTxt=v=>v==null?'—':(v>0?'+':'')+v.toFixed(1).replace('.',',')+'%';
+function renderRel(){
+  relData=relCalc();
+  if(!relData.length){$('#rOut').innerHTML='<span class="mut">Nenhuma compra encontrada com esses filtros.</span>';$('#rBtns').classList.add('hide');return}
+  $('#rBtns').classList.remove('hide');
+  $('#rOut').innerHTML=relData.slice(0,40).map(g=>`<div class="li" style="display:block"><b>${esc(g.name)}</b><div class="scroll"><table><tr><th>Mercado</th><th>Compras</th><th>Menor</th><th>Média</th><th>Maior</th><th>Último</th></tr>${g.per.map(r=>`<tr><td>${esc(r.market)}</td><td>${r.n}</td><td>${brl(r.min)}</td><td>${brl(r.avg)}</td><td>${brl(r.max)}</td><td>${brl(r.last)} <small class="mut">${fd(r.lastDate||'')}</small></td></tr>`).join('')}</table></div>${relData.length===1&&g.hist.length>1?svgChart(g.hist):''}<details style="margin-top:6px"><summary class="mut">Compras em ordem de data (${g.hist.length})</summary><div class="scroll"><table><tr><th>Data</th><th>Mercado</th><th>Preço</th><th>Variação</th></tr>${g.hist.slice().reverse().map(h=>`<tr><td>${fd(h.date||'')}</td><td>${esc(h.market)}</td><td>${brl(h.price)}</td><td class="${h.v>0?'des':h.v<0?'rec':''}">${varTxt(h.v)}</td></tr>`).join('')}</table></div></details></div>`).join('')+(relData.length>40?`<p class="mut">Mostrando 40 de ${relData.length} produtos. O PDF e o CSV trazem todos.</p>`:'');
+}
+$('#rGo').onclick=renderRel;
+$('#rCsv').onclick=()=>{if(!relData)return;const q=v=>'"'+String(v).replace(/"/g,'""')+'"',rows=['produto;mercado;data;preco;variacao_pct'];
+  relData.forEach(g=>g.hist.forEach(h=>rows.push([g.name,h.market,h.date,String(h.price).replace('.',','),h.v==null?'':h.v.toFixed(1).replace('.',',')].map(q).join(';'))));
+  baixar('historico-precos-'+today+'.csv','\ufeff'+rows.join('\n'))};
+$('#rPdf').onclick=async()=>{
+  if(!relData||!relData.length)return;
+  if(!window.jspdf)return alert('O gerador de PDF não carregou. Recarregue a página ou use o CSV.');
+  const doc=new window.jspdf.jsPDF({unit:'mm',format:'a4'}),W=210,H=297,M=14,f2=v=>v.toFixed(2).replace('.',','),cut=(t,w)=>doc.splitTextToSize(String(t).replace(/[\u2013\u2014]/g,'-'),w)[0];
+  let y=0;
+  const head=()=>{doc.setFont('helvetica','bold');doc.setFontSize(15);doc.setTextColor(30,30,30);doc.text('Histórico de preços',M,16);doc.setFont('helvetica','normal');doc.setFontSize(9.5);doc.setTextColor(100,100,100);
+    const fl=[$('#rProd').value.trim()?'Produto: '+$('#rProd').value.trim():'Todos os produtos',$('#rMerc').value||'Todos os mercados',($('#rDe').value?'de '+fd($('#rDe').value):'')+($('#rAte').value?' até '+fd($('#rAte').value):''),'Valores em R$'].filter(Boolean).join('  |  ');
+    doc.text(cut(fl,W-2*M),M,22);return 30};
+  y=head();
+  const need=n=>{if(y+n>H-16){doc.addPage();y=head()}};
+  relData.forEach(g=>{
+    need(30);doc.setFont('helvetica','bold');doc.setFontSize(11);doc.setTextColor(30,30,30);doc.text(cut(g.name,W-2*M),M,y);y+=6;
+    doc.setFontSize(8.5);doc.setTextColor(90,90,90);doc.text('Mercado',M,y);[['Compras',98],['Menor',120],['Média',142],['Maior',164]].forEach(([t,x])=>doc.text(t,x,y,{align:'right'}));doc.text('Último (data)',W-M,y,{align:'right'});y+=4.5;
+    doc.setFont('helvetica','normal');doc.setTextColor(30,30,30);
+    g.per.forEach(r=>{need(6);doc.text(cut(r.market,70),M,y);doc.text(String(r.n),98,y,{align:'right'});doc.text(f2(r.min),120,y,{align:'right'});doc.text(f2(r.avg),142,y,{align:'right'});doc.text(f2(r.max),164,y,{align:'right'});doc.text(f2(r.last)+' ('+fd(r.lastDate||'')+')',W-M,y,{align:'right'});y+=4.8});
+    y+=1.5;need(10);doc.setFont('helvetica','bold');doc.setTextColor(90,90,90);doc.text('Data',M,y);doc.text('Mercado',M+26,y);doc.text('Preço',150,y,{align:'right'});doc.text('Variação',W-M,y,{align:'right'});y+=4.5;
+    doc.setFont('helvetica','normal');
+    g.hist.slice().reverse().forEach(h=>{need(6);doc.setTextColor(30,30,30);doc.text(fd(h.date||''),M,y);doc.text(cut(h.market,100),M+26,y);doc.text(f2(h.price),150,y,{align:'right'});
+      doc.setTextColor(...(h.v>0?[179,64,47]:h.v<0?[31,122,77]:[120,120,120]));doc.text(varTxt(h.v).replace('—','-'),W-M,y,{align:'right'});y+=4.6});
+    y+=6});
+  const N=doc.getNumberOfPages();
+  for(let i=1;i<=N;i++){doc.setPage(i);doc.setFont('helvetica','normal');doc.setFontSize(8);doc.setTextColor(130,130,130);doc.text('Histórico de preços - gerado em '+fd(today),M,H-8);doc.text('Página '+i+' de '+N,W-M,H-8,{align:'right'})}
+  await baixar('historico-precos-'+today+'.pdf',doc.output('arraybuffer'));
+};
+$('#bcData').value=today;$('#mData').value=today;
 
 /* ---------- DRE ---------- */
 const GR0={rb:'Receita bruta de vendas',orec:'Outras receitas operacionais',rfin:'Receitas financeiras',ded:'Deduções da receita (impostos sobre vendas, devoluções)',cmv:'Custo das mercadorias vendidas (CMV)',pes:'Despesas com pessoal',adm:'Despesas administrativas',com:'Despesas comerciais',out:'Outras despesas operacionais',dfin:'Despesas financeiras',ir:'IR e CSLL'};
@@ -715,6 +871,7 @@ function startData(){
   db.doc('config/loja').onSnapshot(s=>{if(s.exists&&document.activeElement!==$('#dLoja'))$('#dLoja').value=s.data().nome||''},err);
   db.doc('config/dreStruct').onSnapshot(s=>{const d=s.exists?s.data():{};ds={labels:d.labels||{},custom:d.custom||[]};rebuild();renderDre();renderDEdit();renderLn()},err);
   db.collection('items').onSnapshot(s=>{items=s.docs.map(d=>({id:d.id,...d.data()}));renderComp()},err);
+  db.doc('config/mercados').onSnapshot(s=>{mercMap=(s.exists&&s.data().map)||{}},err);
   db.collection('closed').onSnapshot(s=>{closedDocs=s.docs.map(d=>({id:d.id,...d.data()}));closed=new Set(closedDocs.map(d=>d.id));renderResumo();renderLista()},err);
 }
 function showLogin(msg){$('#login').classList.remove('hide');$('#lgMsg').textContent=msg||''}
